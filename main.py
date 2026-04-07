@@ -274,9 +274,7 @@ def get_all_images() -> list[str]:
         logger.error(f"crictl images failed: {img.stderr}")
         return []
     image_list = img.stdout.strip().splitlines()
-    logger.info(
-        f"Found {len(image_list)} images to check"
-    )
+    logger.info(f"Found {len(image_list)} images to check")
     return image_list
 
 
@@ -398,8 +396,9 @@ def run_prune(days: int = 14):
                 )
                 errors += 1
             else:
+                tag_str = ", ".join(tags) if tags else "<no tags>"
                 logger.info(
-                    f"Successfully pruned image: {img}, created: {created_dt.isoformat()}"
+                    f"Successfully pruned image: {img} ({tag_str}), created: {created_dt.isoformat()}"
                 )
                 images_pruned += 1
 
