@@ -1,4 +1,4 @@
-from fastapi import FastAPI, Request, HTTPException, BackgroundTasks
+from fastapi import FastAPI, Request, HTTPException, BackgroundTasks, Response
 import traceback
 import ipaddress
 import subprocess
@@ -10,6 +10,7 @@ import logging
 from datetime import datetime, timezone
 from apscheduler.schedulers.background import BackgroundScheduler
 from apscheduler.triggers.cron import CronTrigger
+from prometheus_client import Counter, Gauge, generate_latest, CONTENT_TYPE_LATEST
 
 # Configure debug mode via environment variable
 DEBUG_MODE = os.getenv("DEBUG", "false").lower() in ("true", "1", "yes")
@@ -35,6 +36,35 @@ else:
 logger = logging.getLogger(__name__)
 logger.setLevel(logging.DEBUG if DEBUG_MODE else logging.INFO)
 logger.addHandler(console_handler)
+
+# Prometheus Metrics
+PULL_REQUESTS_TOTAL = Counter(
+    "image_pull_requests_total",
+    "Total number of pull requests received",
+    ["status", "image"],
+)
+PULL_ERRORS_TOTAL = Counter(
+    "image_pull_errors_total",
+    "Count of specific error types during image pulling",
+    ["error_type"],
+)
+PRUNE_OPERATIONS_TOTAL = Counter(
+    "image_prune_operations_total", "Total number of prune jobs", ["status"]
+)
+IMAGES_PRUNED_TOTAL = Counter(
+    "images_pruned_total", "Total count of images removed by the pruning service"
+)
+IMAGES_IGNORED_TOTAL = Counter(
+    "images_ignored_total", "Total count of images skipped during pruning"
+)
+HOST_DISK_USAGE_BYTES = Gauge(
+    "host_disk_usage_bytes", "Current free space on the host in bytes"
+)
+LAST_PRUNE_TIMESTAMP_SECONDS = Gauge(
+    "last_prune_timestamp_seconds",
+    "Unix timestamp of the last successful pruning operation",
+)
+SERVICE_UP = Gauge("service_up", "Binary gauge indicating service is up")
 
 # Define image lock
 image_lock = threading.Lock()
@@ -156,6 +186,7 @@ def run_pull(image: str):
 
                 if result.returncode == 0:
                     logger.info(f"Successfully pulled image: {image}")
+                    PULL_REQUESTS_TOTAL.labels(status="success", image=image).inc()
                     # Try to get image creation time for logging
                     created_time = get_image_created(image)
                     if created_time:
@@ -168,22 +199,40 @@ def run_pull(image: str):
                     logger.error(
                         f"Failed to pull image {image}: Command returned code {result.returncode}, stderr: {result.stderr}"
                     )
+                    PULL_REQUESTS_TOTAL.labels(status="failure", image=image).inc()
+                    # Determine error type for metrics
+                    error_type = "unknown"
+                    if "not found" in result.stderr.lower():
+                        error_type = "not_found"
+                    elif "timeout" in result.stderr.lower():
+                        error_type = "timeout"
+                    elif "no space" in result.stderr.lower():
+                        error_type = "insufficient_disk"
+                    PULL_ERRORS_TOTAL.labels(error_type=error_type).inc()
             else:
                 logger.warning(
                     f"Insufficient storage available for pulling image: {image}"
                 )
+                PULL_REQUESTS_TOTAL.labels(status="failure", image=image).inc()
+                PULL_ERRORS_TOTAL.labels(error_type="insufficient_disk").inc()
         except subprocess.TimeoutExpired:
             logger.error(
                 f"Pull operation timed out for image: {image}, command was blocked after 30 minutes"
             )
+            PULL_REQUESTS_TOTAL.labels(status="failure", image=image).inc()
+            PULL_ERRORS_TOTAL.labels(error_type="timeout").inc()
         except FileNotFoundError as e:
             logger.error(
                 f"Required binary not found during pull for image {image}: {str(e)}"
             )
+            PULL_REQUESTS_TOTAL.labels(status="failure", image=image).inc()
+            PULL_ERRORS_TOTAL.labels(error_type="not_found").inc()
         except Exception as e:
             logger.error(
                 f"Unexpected error during pull for {image}: {str(e)}\n{traceback.format_exc()}"
             )
+            PULL_REQUESTS_TOTAL.labels(status="failure", image=image).inc()
+            PULL_ERRORS_TOTAL.labels(error_type="unexpected").inc()
     logger.debug(f"Lock released after pull operation for image: {image}")
 
 
@@ -366,6 +415,7 @@ def run_prune(days: int = 14):
                     f"Skipping image {img} because tag {matched_tag} is in the ignore list"
                 )
                 images_ignored += 1
+                IMAGES_IGNORED_TOTAL.inc()
                 continue
 
             created_dt = get_image_created(img)
@@ -401,10 +451,16 @@ def run_prune(days: int = 14):
                     f"Successfully pruned image: {img} ({tag_str}), created: {created_dt.isoformat()}"
                 )
                 images_pruned += 1
+                IMAGES_PRUNED_TOTAL.inc()
 
     logger.info(
         f"Pruning operation completed. Removed {images_pruned} images, {images_ignored} ignored by name, {errors} errors"
     )
+    LAST_PRUNE_TIMESTAMP_SECONDS.set(datetime.now(timezone.utc).timestamp())
+    if errors == 0:
+        PRUNE_OPERATIONS_TOTAL.labels(status="success").inc()
+    else:
+        PRUNE_OPERATIONS_TOTAL.labels(status="failure").inc()
 
 
 # Configure FastAPI app
@@ -417,12 +473,41 @@ app = FastAPI(
 )
 
 
+async def update_system_metrics():
+    """
+    Periodic task to update system-related gauges.
+    """
+    while True:
+        try:
+            disk_path = "/host" if IN_CONTAINER else "/"
+            usage = shutil.disk_usage(disk_path)
+            HOST_DISK_USAGE_BYTES.set(usage.free)
+            SERVICE_UP.set(1)
+        except Exception as e:
+            logger.error(f"Failed to update system metrics: {str(e)}")
+            SERVICE_UP.set(0)
+
+        await asyncio.sleep(60)
+
+
+import asyncio
+
+
+@app.get("/metrics")
+async def metrics():
+    """
+    Expose Prometheus metrics.
+    """
+    return Response(content=generate_latest(), media_type=CONTENT_TYPE_LATEST)
+
+
 @app.on_event("startup")
 async def startup_event():
     """
     Handle application startup events.
     """
     await configure_scheduler()
+    asyncio.create_task(update_system_metrics())
     logger.info("Application startup complete")
 
 
