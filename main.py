@@ -204,10 +204,9 @@ def parse_rfc3339(ts: str) -> datetime:
         ts = f"{base}.{frac}"
     return datetime.fromisoformat(ts).replace(tzinfo=timezone.utc)
 
-
 def get_used_images() -> set[str]:
     """
-    Return a set of image references used by any container.
+    Return a set of image references (both tags and digests) used by containers.
     """
     ps = run_in_host(["ps", "-a", "-q"])
     if ps.returncode != 0:
@@ -221,24 +220,27 @@ def get_used_images() -> set[str]:
 
     used = set()
     for cid in ids:
-        logger.debug(f"Checking container ID: {cid}")
         insp = run_in_host(["inspect", cid])
         if insp.returncode != 0:
-            logger.debug(f"Failed to inspect container {cid}")
             continue
         obj = json.loads(insp.stdout)
+        
+        # Grab the digest reference
         ref = obj.get("status", {}).get("imageRef")
         if ref:
-            logger.debug(f"Container {cid} uses image: {ref}")
             used.add(ref)
-    logger.info(f"Identified {len(used)} used images")
+            
+        # Grab the tag reference
+        tag = obj.get("status", {}).get("image", {}).get("image")
+        if tag:
+            used.add(tag)
+            
+    logger.info(f"Identified {len(used)} used image references")
     return used
-
 
 def get_image_data():
     """
-    Fetch all images and their tags using JSON output from crictl.
-    Returns a tuple of (list of image ids, map of id -> list of tags).
+    Fetch all images, returning a list of IDs and a map of ID to tags & digests.
     """
     logger.debug("Fetching image data via JSON output")
     res = run_in_host(["images", "--output", "json"])
@@ -251,21 +253,25 @@ def get_image_data():
         images_list = data.get("images", [])
 
         ids = []
-        tag_map = {}
+        info_map = {}
 
         for img in images_list:
             img_id = img.get("id")
             tags = img.get("repoTags", [])
+            digests = img.get("repoDigests", [])
+            
             if img_id:
                 ids.append(img_id)
-                tag_map[img_id] = tags
+                info_map[img_id] = {
+                    "tags": tags,
+                    "digests": digests
+                }
 
-        logger.debug(f"Successfully mapped {len(ids)} images with their tags")
-        return ids, tag_map
+        logger.debug(f"Successfully mapped {len(ids)} images")
+        return ids, info_map
     except json.JSONDecodeError as e:
         logger.error(f"Failed to parse crictl JSON output: {str(e)}")
         return [], {}
-
 
 def get_all_images() -> list[str]:
     logger.debug("Fetching list of all images")
@@ -331,81 +337,65 @@ def run_in_host(cmd):
         logger.debug(f"Error executing command {' '.join(cmd)}: {str(e)}")
         raise RuntimeError(f"Command execution failed: {str(e)}")
 
-
 def run_prune(days: int = 14):
-    """
-    Prune images that are:
-    - older than `days`
-    - not used by any container
-    - not in the ignore list
-    """
     logger.info(f"Pruning operation started with {days} days threshold")
     images_pruned = 0
     images_ignored = 0
     errors = 0
 
     with image_lock:
-        logger.debug(f"Lock acquired for pruning operation with {days} days threshold")
         now = datetime.now(timezone.utc)
         cutoff_seconds = days * 24 * 60 * 60
 
         used_images = get_used_images()
-        all_images, tag_map = get_image_data()
-        logger.info(f"Found {len(all_images)} total images, {len(used_images)} in use")
+        all_images, info_map = get_image_data()
+        
+        logger.info(f"Found {len(all_images)} total images, {len(used_images)} container references in use")
 
         for img in all_images:
-            logger.debug(f"Processing image: {img}")
+            info = info_map.get(img, {"tags": [], "digests": []})
+            tags = info.get("tags", [])
+            digests = info.get("digests", [])
 
             # Check ignore list
-            tags = tag_map.get(img, [])
-            matched_tag = next(
-                (tag for tag in tags if tag in IGNORE_PRUNE_NAMES_SET), None
-            )
+            matched_tag = next((tag for tag in tags if tag in IGNORE_PRUNE_NAMES_SET), None)
             if matched_tag:
-                logger.info(
-                    f"Skipping image {img} because tag {matched_tag} is in the ignore list"
-                )
+                logger.info(f"Skipping image {img} because tag {matched_tag} is ignored")
                 images_ignored += 1
                 continue
 
             created_dt = get_image_created(img)
             if not created_dt:
-                logger.warning(f"Could not determine creation time for image: {img}")
                 continue
 
             age_seconds = (now - created_dt).total_seconds()
             if age_seconds < cutoff_seconds:
-                logger.debug(
-                    f"Skipping image: {img}, reason: too new ({age_seconds / 86400:.1f} days < {days} days)"
-                )
                 continue
 
+            # NEW: Check if the ID, any Tag, or any Digest is actively used
+            is_used = False
             if img in used_images:
-                logger.debug(
-                    f"Skipping image: {img}, reason: in use by running container"
-                )
+                is_used = True
+            elif any(tag in used_images for tag in tags):
+                is_used = True
+            elif any(digest in used_images for digest in digests):
+                is_used = True
+
+            if is_used:
+                logger.debug(f"Skipping image: {img}, reason: in use by running container")
                 continue
 
-            logger.debug(
-                f"Attempting to prune image: {img}, age={age_seconds / 86400:.1f} days, created={created_dt.isoformat()}"
-            )
+            # Prune logic
             r = run_in_host(["rmi", img])
             if r.returncode != 0:
-                logger.error(
-                    f"Failed to remove image {img}: Command returned code {r.returncode}, stderr: {r.stderr}"
-                )
+                logger.error(f"Failed to remove image {img}: {r.stderr}")
                 errors += 1
             else:
                 tag_str = ", ".join(tags) if tags else "<no tags>"
-                logger.info(
-                    f"Successfully pruned image: {img} ({tag_str}), created: {created_dt.isoformat()}"
-                )
+                logger.info(f"Successfully pruned image: {img} ({tag_str})")
                 images_pruned += 1
 
-    logger.info(
-        f"Pruning operation completed. Removed {images_pruned} images, {images_ignored} ignored by name, {errors} errors"
-    )
-
+    logger.info(f"Pruning operation completed. Removed {images_pruned}, Ignored {images_ignored}, Errors {errors}")
 
 # Configure FastAPI app
 app = FastAPI(
