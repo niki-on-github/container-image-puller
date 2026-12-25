@@ -2,7 +2,10 @@ name: container
 
 on:
   workflow_dispatch:
+  pull_request:
   push:
+    branches:
+    - main
     tags:
     - "v*.*.*"
     - "v*.*"
@@ -10,13 +13,16 @@ on:
 env:
   REGISTRY_IMAGE: ghcr.io/niki-on-github/container-image-puller
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+
 jobs:
   build:
     runs-on: ubuntu-latest
     if: "!contains(github.event.head_commit.message, '[ci-skip]')"
     steps:
     - name: Checkout
-      uses: actions/checkout@v4
+      uses: actions/checkout@v7
 
     - name: Prepare
       id: prep
@@ -33,6 +39,10 @@ jobs:
           # :v1.0.0,:v1,:latest
           TAGS="${TAGS},${REGISTRY_IMAGE}:latest"
         fi
+        if [[ $GITHUB_REF == refs/heads/main ]]; then
+          # every merge to main (e.g. renovate automerge) updates :latest
+          TAGS="${REGISTRY_IMAGE}:main,${REGISTRY_IMAGE}:latest"
+        fi
         echo "tags=${TAGS}" >> $GITHUB_OUTPUT
 
         if [ "${{github.event_name}}" == "pull_request" ]; then
@@ -47,29 +57,48 @@ jobs:
         echo "github_server_url=\"${GITHUB_SERVER_URL}\"" >> $GITHUB_OUTPUT
 
     - name: Set up QEMU
-      uses: docker/setup-qemu-action@v3
+      uses: docker/setup-qemu-action@v4
       with:
         platforms: all
 
     - name: Set up Docker Buildx
       id: buildx
-      uses: docker/setup-buildx-action@v3
+      uses: docker/setup-buildx-action@v4
       with:
-        install: true
         version: latest
         driver-opts: image=moby/buildkit:master
 
     - name: Login to GitHub Container Registry
       if: github.event_name != 'pull_request'
-      uses: docker/login-action@v3
+      uses: docker/login-action@v4
       with:
         registry: ghcr.io
         username: ${{ secrets.GHCR_USERNAME }}
         password: ${{ secrets.GHCR_TOKEN }}
 
+    - name: Build for smoke test
+      uses: docker/build-push-action@v7
+      with:
+        builder: ${{ steps.buildx.outputs.name }}
+        context: .
+        file: ./Dockerfile
+        platforms: linux/amd64
+        load: true
+        tags: smoke-test:local
+        cache-from: ${{ steps.prep.outputs.cache_from }}
+
+    - name: Smoke test
+      run: |
+        docker run -d --name smoke -e PRUNE_SCHEDULE="0 3 * * *" -p 8080:8080 smoke-test:local
+        if ! curl -fsS --retry 15 --retry-delay 1 --retry-all-errors -o /dev/null http://127.0.0.1:8080/openapi.json; then
+          docker logs smoke
+          exit 1
+        fi
+        docker rm -f smoke
+
     - name: Build and Push
       id: docker_build
-      uses: docker/build-push-action@v6
+      uses: docker/build-push-action@v7
       with:
         builder: ${{ steps.buildx.outputs.name }}
         context: .

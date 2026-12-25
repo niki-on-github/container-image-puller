@@ -15,7 +15,7 @@
           uvicorn
           apscheduler
         ];
-        pythonEnv = pkgs.python311.withPackages pythonPackages;
+        pythonEnv = pkgs.python314.withPackages pythonPackages;
       in {
         devShells.default = pkgs.mkShell {
           buildInputs = [ pythonEnv ];
